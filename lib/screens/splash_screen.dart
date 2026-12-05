@@ -22,7 +22,7 @@ class _SplashScreenState extends State<SplashScreen> {
 
   Future<void> _initialize() async {
     try {
-      await _tryAutoLogin().timeout(const Duration(seconds: 10));
+      await _tryAutoLogin().timeout(const Duration(seconds: 25));
     } on TimeoutException {
       _go(const LoginScreen());
     }
