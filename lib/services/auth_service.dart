@@ -1,6 +1,11 @@
+import 'dart:async';
+import 'dart:io' as io;
+
 import 'package:cookie_jar/cookie_jar.dart';
 import 'package:dio/dio.dart';
 import 'package:dio_cookie_manager/dio_cookie_manager.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart' as iaw;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -8,11 +13,19 @@ import 'background_service.dart';
 import 'grades_service.dart';
 import 'profile_service.dart';
 
+/// Authentication against a5.fhv.at.
+///
+/// The classic username/password form (LoginHandler) is no longer accepted by
+/// the server. Login now runs through SSO: a5.fhv.at -> login.fhv.at
+/// (Shibboleth, OIDC) -> Microsoft Entra ID. That flow is completed inside a
+/// WebView; afterwards the a5.fhv.at session cookies are copied from the
+/// WebView cookie store into the Dio cookie jar used by all services.
 class AuthService {
-  static const _loginUrl =
-      'https://a5.fhv.at/ajax/120/LoginResponsive/LoginHandler';
+  static const ssoStartUrl = 'https://a5.fhv.at/sso/login?id=1';
+  static const _a5Origin = 'https://a5.fhv.at/';
   static const _sessionCheckUrl = 'https://a5.fhv.at/de/noten.php';
-  static const _domainId = '8';
+  static const _ssoFlagKey = 'sso_logged_in';
+  static const _silentReloginTimeout = Duration(seconds: 20);
 
   static final AuthService _instance = AuthService._internal();
   factory AuthService() => _instance;
@@ -25,6 +38,8 @@ class AuthService {
   bool _initialized = false;
   bool _isLoggedIn = false;
   bool get isLoggedIn => _isLoggedIn;
+
+  Future<bool>? _reloginInFlight;
 
   Future<void> init() async {
     if (_initialized) return;
@@ -43,48 +58,41 @@ class AuthService {
     _initialized = true;
   }
 
-  Future<bool> login(
-    String username,
-    String password, {
-    bool permanentLogin = false,
-  }) async {
+  /// Returns true if the given WebView URL means the SSO round trip has
+  /// finished and we are back on a5.fhv.at outside of the /sso/ endpoints.
+  static bool isSsoCompleteUrl(Uri? url) {
+    if (url == null) return false;
+    return url.host == 'a5.fhv.at' && !url.path.startsWith('/sso');
+  }
+
+  /// Copies the a5.fhv.at cookies from the WebView cookie store into the Dio
+  /// cookie jar and verifies the session. Call after the SSO flow landed on
+  /// a5.fhv.at.
+  Future<bool> completeSsoLogin() async {
     await init();
-    try {
-      await _dio.post(
-        _loginUrl,
-        data: {
-          'username': username,
-          'password': password,
-          'domain-id': _domainId,
-          'permanent-login': permanentLogin ? '1' : '0',
-        },
-        options: Options(
-          contentType: Headers.formUrlEncodedContentType,
-          followRedirects: true,
-        ),
-      );
-
-      _isLoggedIn = await checkSession();
-
-      if (_isLoggedIn) {
-        await _storage.write(key: 'username', value: username);
-        await _storage.write(key: 'password', value: password);
-
-        final cookies = await _cookieJar.loadForRequest(Uri.parse(_loginUrl));
-        final session = cookies.firstOrNull;
-        if (session != null) {
-          await _storage.write(
-            key: 'session_id',
-            value: '${session.name}=${session.value}',
-          );
-        }
-      }
-
-      return _isLoggedIn;
-    } on DioException catch (e) {
-      _isLoggedIn = false;
-      throw LoginException(_mapDioError(e));
+    await _importWebViewCookies();
+    _isLoggedIn = await checkSession();
+    if (_isLoggedIn) {
+      await _storage.write(key: _ssoFlagKey, value: '1');
     }
+    return _isLoggedIn;
+  }
+
+  Future<void> _importWebViewCookies() async {
+    final webCookies = await iaw.CookieManager.instance().getCookies(
+      url: iaw.WebUri(_a5Origin),
+    );
+    final cookies = webCookies
+        .where((c) => c.value != null)
+        .map(
+          (c) => io.Cookie(c.name, c.value.toString())
+            ..path = '/'
+            ..secure = true
+            ..httpOnly = true,
+        )
+        .toList();
+    if (cookies.isEmpty) return;
+    await _cookieJar.saveFromResponse(Uri.parse(_a5Origin), cookies);
   }
 
   Future<bool> checkSession() async {
@@ -98,7 +106,8 @@ class AuthService {
       final location = response.headers.value('location') ?? '';
       _isLoggedIn =
           status == 200 ||
-          (status == 302 && !location.toLowerCase().contains('login'));
+          ((status == 302 || status == 307) &&
+              !location.toLowerCase().contains('login'));
       return _isLoggedIn;
     } catch (_) {
       _isLoggedIn = false;
@@ -107,22 +116,60 @@ class AuthService {
   }
 
   Future<bool> hasCredentials() async {
-    final username = await _storage.read(key: 'username');
-    return username != null;
+    final flag = await _storage.read(key: _ssoFlagKey);
+    return flag != null;
   }
 
-  Future<bool> autoLogin() async {
+  Future<bool> autoLogin() {
+    return _reloginInFlight ??= _silentRelogin().whenComplete(
+      () => _reloginInFlight = null,
+    );
+  }
+
+  Future<bool> _silentRelogin() async {
     await init();
-    final username = await _storage.read(key: 'username');
-    final password = await _storage.read(key: 'password');
-    if (username == null || password == null) return false;
-    return login(username, password);
+    if (!await hasCredentials()) return false;
+
+    final done = Completer<bool>();
+    iaw.HeadlessInAppWebView? webView;
+    webView = iaw.HeadlessInAppWebView(
+      initialUrlRequest: iaw.URLRequest(url: iaw.WebUri(ssoStartUrl)),
+      onLoadStop: (controller, url) async {
+        if (done.isCompleted || !isSsoCompleteUrl(url)) return;
+        try {
+          done.complete(await completeSsoLogin());
+        } catch (e) {
+          done.complete(false);
+        }
+      },
+      onReceivedError: (controller, request, error) {
+        if (request.isForMainFrame == true && !done.isCompleted) {
+          done.complete(false);
+        }
+      },
+    );
+
+    try {
+      await webView.run();
+      return await done.future.timeout(
+        _silentReloginTimeout,
+        onTimeout: () => false,
+      );
+    } catch (e) {
+      debugPrint('[AuthService] silent SSO relogin failed: $e');
+      return false;
+    } finally {
+      await webView.dispose();
+    }
   }
 
   Future<void> logout() async {
     _isLoggedIn = false;
     await _cookieJar.deleteAll();
     await _storage.deleteAll();
+    try {
+      await iaw.CookieManager.instance().deleteAllCookies();
+    } catch (_) {}
 
     await GradesService().clearCache();
     await ProfileService().clearCache();
@@ -142,22 +189,4 @@ class AuthService {
     }
     return response;
   }
-
-  String _mapDioError(DioException e) {
-    return switch (e.type) {
-      DioExceptionType.connectionTimeout || DioExceptionType.receiveTimeout =>
-        'Verbindung zum Server hat zu lange gedauert.',
-      DioExceptionType.connectionError =>
-        'Keine Verbindung. Bitte Internetverbindung prüfen.',
-      _ => 'Unbekannter Fehler: ${e.message}',
-    };
-  }
-}
-
-class LoginException implements Exception {
-  final String message;
-  LoginException(this.message);
-
-  @override
-  String toString() => message;
 }
