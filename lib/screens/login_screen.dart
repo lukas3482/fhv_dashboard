@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 import '../services/auth_service.dart';
 import 'home_screen.dart';
@@ -11,51 +12,28 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  final _formKey = GlobalKey<FormState>();
-  final _usernameController = TextEditingController();
-  final _passwordController = TextEditingController();
-
-  bool _passwordVisible = false;
-  bool _permanentLogin = false;
-  bool _isLoading = false;
   String? _errorMessage;
 
-  @override
-  void dispose() {
-    _usernameController.dispose();
-    _passwordController.dispose();
-    super.dispose();
-  }
+  Future<void> _startSso() async {
+    setState(() => _errorMessage = null);
 
-  Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
+    final success = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(builder: (_) => const SsoLoginScreen()),
+    );
 
-    setState(() {
-      _isLoading = true;
-      _errorMessage = null;
-    });
+    if (!mounted) return;
 
-    try {
-      final success = await AuthService().login(
-        _usernameController.text.trim(),
-        _passwordController.text,
-        permanentLogin: _permanentLogin,
+    if (success == true) {
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (_) => const HomeScreen()),
       );
-
-      if (!mounted) return;
-
-      if (success) {
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(builder: (_) => const HomeScreen()),
-        );
-      } else {
-        setState(() => _errorMessage = 'Benutzername oder Passwort falsch.');
-      }
-    } on LoginException catch (e) {
-      setState(() => _errorMessage = e.message);
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
+    } else if (success == false) {
+      setState(
+        () =>
+            _errorMessage = 'Anmeldung fehlgeschlagen. Bitte erneut versuchen.',
+      );
     }
   }
 
@@ -66,101 +44,121 @@ class _LoginScreenState extends State<LoginScreen> {
         child: Center(
           child: SingleChildScrollView(
             padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
-            child: Form(
-              key: _formKey,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Text(
-                    'FHV Dashboard',
-                    style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Anmeldung',
-                    style: Theme.of(
-                      context,
-                    ).textTheme.bodyMedium?.copyWith(color: Colors.grey),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 40),
-                  TextFormField(
-                    controller: _usernameController,
-                    decoration: const InputDecoration(
-                      labelText: 'Benutzername',
-                      prefixIcon: Icon(Icons.person_outline),
-                      border: OutlineInputBorder(),
-                    ),
-                    textInputAction: TextInputAction.next,
-                    autofillHints: const [AutofillHints.username],
-                    validator: (v) =>
-                        (v == null || v.trim().isEmpty) ? 'Pflichtfeld' : null,
-                  ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'FHV Dashboard',
+                  style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Anmeldung',
+                  style: Theme.of(
+                    context,
+                  ).textTheme.bodyMedium?.copyWith(color: Colors.grey),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 40),
+                Text(
+                  'Die Anmeldung erfolgt über das FHV-Konto (Microsoft). '
+                  'Aktiviere dort „Angemeldet bleiben“, damit die App sich '
+                  'später automatisch neu anmelden kann.',
+                  style: Theme.of(context).textTheme.bodyMedium,
+                  textAlign: TextAlign.center,
+                ),
+                if (_errorMessage != null) ...[
                   const SizedBox(height: 16),
-                  TextFormField(
-                    controller: _passwordController,
-                    obscureText: !_passwordVisible,
-                    decoration: InputDecoration(
-                      labelText: 'Passwort',
-                      prefixIcon: const Icon(Icons.lock_outline),
-                      border: const OutlineInputBorder(),
-                      suffixIcon: IconButton(
-                        icon: Icon(
-                          _passwordVisible
-                              ? Icons.visibility_off
-                              : Icons.visibility,
-                        ),
-                        onPressed: () => setState(
-                          () => _passwordVisible = !_passwordVisible,
-                        ),
-                      ),
+                  Text(
+                    _errorMessage!,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
                     ),
-                    textInputAction: TextInputAction.done,
-                    autofillHints: const [AutofillHints.password],
-                    onFieldSubmitted: (_) => _submit(),
-                    validator: (v) =>
-                        (v == null || v.isEmpty) ? 'Pflichtfeld' : null,
-                  ),
-                  const SizedBox(height: 8),
-                  CheckboxListTile(
-                    value: _permanentLogin,
-                    onChanged: (v) =>
-                        setState(() => _permanentLogin = v ?? false),
-                    title: const Text('Angemeldet bleiben'),
-                    controlAffinity: ListTileControlAffinity.leading,
-                    contentPadding: EdgeInsets.zero,
-                  ),
-                  if (_errorMessage != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      _errorMessage!,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
-                      ),
-                      textAlign: TextAlign.center,
-                    ),
-                  ],
-                  const SizedBox(height: 24),
-                  FilledButton(
-                    onPressed: _isLoading ? null : _submit,
-                    style: FilledButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                    ),
-                    child: _isLoading
-                        ? const SizedBox(
-                            height: 20,
-                            width: 20,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Text('Anmelden'),
+                    textAlign: TextAlign.center,
                   ),
                 ],
-              ),
+                const SizedBox(height: 24),
+                FilledButton.icon(
+                  onPressed: _startSso,
+                  icon: const Icon(Icons.login),
+                  label: const Text('Mit FHV-Konto anmelden'),
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                  ),
+                ),
+              ],
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class SsoLoginScreen extends StatefulWidget {
+  const SsoLoginScreen({super.key});
+
+  @override
+  State<SsoLoginScreen> createState() => _SsoLoginScreenState();
+}
+
+class _SsoLoginScreenState extends State<SsoLoginScreen> {
+  double _progress = 0;
+  bool _finishing = false;
+
+  Future<void> _onLoadStop(
+    InAppWebViewController controller,
+    WebUri? url,
+  ) async {
+    if (_finishing || !AuthService.isSsoCompleteUrl(url)) return;
+    setState(() => _finishing = true);
+
+    bool success;
+    try {
+      success = await AuthService().completeSsoLogin();
+    } catch (_) {
+      success = false;
+    }
+    if (!mounted) return;
+    Navigator.pop(context, success);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('FHV Anmeldung'),
+        bottom: _progress < 1 || _finishing
+            ? PreferredSize(
+                preferredSize: const Size.fromHeight(3),
+                child: LinearProgressIndicator(
+                  value: _finishing ? null : _progress,
+                  minHeight: 3,
+                ),
+              )
+            : null,
+      ),
+      body: Stack(
+        children: [
+          InAppWebView(
+            initialUrlRequest: URLRequest(url: WebUri(AuthService.ssoStartUrl)),
+            initialSettings: InAppWebViewSettings(
+              javaScriptEnabled: true,
+              thirdPartyCookiesEnabled: true,
+            ),
+            onProgressChanged: (controller, progress) {
+              setState(() => _progress = progress / 100);
+            },
+            onLoadStop: _onLoadStop,
+          ),
+          if (_finishing)
+            const ColoredBox(
+              color: Colors.black26,
+              child: Center(child: CircularProgressIndicator()),
+            ),
+        ],
       ),
     );
   }
